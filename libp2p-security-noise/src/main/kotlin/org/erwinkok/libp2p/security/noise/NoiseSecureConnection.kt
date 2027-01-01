@@ -34,10 +34,11 @@ class NoiseSecureConnection(
     override fun attachForReadingImpl(channel: ByteChannel): WriterJob =
         scope.writer(context + CoroutineName("noise-conn-input-loop"), channel) {
             try {
-                val decryptBuffer = ByteArray(MaxPlaintextLength + senderCipherState.macLength)
+                val decryptBuffer = ByteArray(MaxTransportMsgLength)
                 while (!this.channel.isClosedForWrite && !insecureConnection.input.isClosedForRead) {
-                    val length = insecureConnection.input.readShort().toInt()
-                    require(length < MaxPlaintextLength)
+                    // The unsigned length includes the authentication tag (noise-libp2p, Wire Format).
+                    val length = insecureConnection.input.readShort().toUShort().toInt()
+                    require(length in receiverCipherState.macLength..decryptBuffer.size)
                     insecureConnection.input.readFully(decryptBuffer, 0, length)
                     val decryptLength = receiverCipherState.decryptWithAd(null, decryptBuffer, 0, decryptBuffer, 0, length)
                     this.channel.writeFully(decryptBuffer, 0, decryptLength)
