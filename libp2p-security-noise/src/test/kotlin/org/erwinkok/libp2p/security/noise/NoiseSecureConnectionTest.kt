@@ -10,6 +10,7 @@ import io.ktor.utils.io.core.toByteArray
 import io.ktor.utils.io.readFully
 import io.ktor.utils.io.readPacket
 import io.ktor.utils.io.writeFully
+import io.ktor.utils.io.writeShort
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -19,6 +20,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
 import org.erwinkok.libp2p.core.host.LocalIdentity
+import org.erwinkok.libp2p.core.network.Direction
 import org.erwinkok.libp2p.core.network.securitymuxer.SecureConnection
 import org.erwinkok.libp2p.crypto.KeyType
 import org.erwinkok.libp2p.testing.TestConnection
@@ -30,6 +32,8 @@ import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import kotlin.experimental.xor
 import kotlin.math.min
 import kotlin.random.Random
@@ -105,6 +109,39 @@ internal class NoiseSecureConnectionTest {
         val mismatchPeerId = LocalIdentity.random().expectNoErrors().peerId
         coAssertErrorResultMatches(Regex("PeerId mismatch: expected \\w+, but remote key matches \\w+")) { respTransport.secureInbound(connection.remote, mismatchPeerId) }
         deferred.await().close()
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = [0x7fff, 0x8000, 0xffff])
+    fun readsUnsignedTransportLength(recordLength: Int) = runTest {
+        val initTransport = newTestTransport(this, KeyType.ED25519, 2048)
+        val respTransport = newTestTransport(this, KeyType.ED25519, 2048)
+        val connection = TestConnection()
+        val outbound = async {
+            NoiseHandshaker(connection.local, initTransport.localIdentity, respTransport.localIdentity.peerId, Direction.DirOutbound)
+                .runHandshake().expectNoErrors()
+        }
+        val receiver = respTransport.secureInbound(connection.remote, null).expectNoErrors()
+        try {
+            // Write one encrypted record directly. A stream write can split it into smaller records.
+            val sender = outbound.await().senderCipherState
+            val plaintext = ByteArray(recordLength - sender.macLength) { it.toByte() }
+            val ciphertext = ByteArray(recordLength)
+            val length = sender.encryptWithAd(null, plaintext, 0, ciphertext, 0, plaintext.size)
+            assertEquals(recordLength, length)
+            val writer = launch {
+                connection.local.output.writeShort(length.toShort())
+                connection.local.output.writeFully(ciphertext)
+                connection.local.output.flush()
+            }
+            val received = ByteArray(plaintext.size)
+            receiver.input.readFully(received)
+            writer.join()
+            assertArrayEquals(plaintext, received)
+        } finally {
+            receiver.close()
+            connection.local.close()
+        }
     }
 
     @Test
